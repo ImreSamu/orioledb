@@ -359,6 +359,28 @@ btree_bridge_ctid_get_and_inc(BTreeDescr *desc, bool *overflow)
 }
 
 /*
+ * Number of blocks spanned by the bridge ctids handed out so far.
+ */
+BlockNumber
+btree_bridge_ctid_nblocks(BTreeDescr *desc)
+{
+	uint64		ctid;
+	uint64		nblocks;
+	BlockNumber max_block_number = MaxBlockNumber;
+
+	/* See btree_ctid_get_and_inc(). */
+	o_btree_load_shmem_pinned(desc);
+	ctid = pg_atomic_read_u64(&BTREE_GET_META(desc)->bridge_ctid);
+	btree_unpin_meta_page();
+	nblocks = (ctid + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage;
+
+	if (BlockNumberIsValid(max_bridge_ctid_blkno))
+		max_block_number = max_bridge_ctid_blkno;
+
+	return (BlockNumber) Min(nblocks, (uint64) max_block_number);
+}
+
+/*
  * Move the bridge ctid counter past a ctid that was already handed out.
  *
  * The counter only reaches disk with a checkpoint, so recovery has to learn

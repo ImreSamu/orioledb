@@ -517,6 +517,7 @@ extern void o_btree_cleanup_pages(OInMemoryBlkno root, OInMemoryBlkno metaPageBl
 extern ItemPointerData btree_ctid_get_and_inc(BTreeDescr *desc);
 extern ItemPointerData btree_ctid_from_seq(uint64 ctid);
 extern ItemPointerData btree_bridge_ctid_get_and_inc(BTreeDescr *desc, bool *overflow);
+extern BlockNumber btree_bridge_ctid_nblocks(BTreeDescr *desc);
 extern void btree_ctid_update_if_needed(BTreeDescr *desc, ItemPointerData ctid);
 extern void btree_bridge_ctid_update_if_needed(BTreeDescr *desc,
 											   ItemPointerData ctid);

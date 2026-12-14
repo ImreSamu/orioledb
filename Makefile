@@ -122,6 +122,7 @@ REGRESSCHECKS = btree_sys_check \
 				getsomeattrs \
 				hypothetical \
 				index_bridging \
+				index_bridging_brin \
 				include_pk \
 				indices \
 				indices_build \

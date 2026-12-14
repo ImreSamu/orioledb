@@ -1254,6 +1254,166 @@ orioledb_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin,
 	}
 }
 
+/*
+ * Serial BRIN builds need rows in bridge ctid order because brinbuildCallback()
+ * only advances to higher ranges.  An update can change the bridge ctid
+ * without changing the primary key.  Walk the bridge tree for these builds
+ * and for bounded scans such as summarize_range().
+ *
+ * Parallel workers merge partial results by range.  Keep the coordinated
+ * primary scan there and avoid a primary lookup per row for whole-index
+ * builds of other AMs too.
+ */
+typedef struct
+{
+	OTableDescr *descr;
+	BTreeSeqScan *seq_scan;
+	BTreeIterator *bridge_it;
+	ItemPointerData start_iptr;
+	ItemPointerData end_iptr;
+	OBTreeKeyBound start_bound;
+	OBTreeKeyBound end_bound;
+	bool		has_end;
+} BridgedBuildScan;
+
+static void
+bridged_build_scan_begin(BridgedBuildScan *bscan, OTableDescr *descr,
+						 BlockNumber start_blockno, BlockNumber numblocks,
+						 TableScanDesc scan, bool ordered)
+{
+	OIndexDescr *bridge = descr->bridge;
+
+	memset(bscan, 0, sizeof(*bscan));
+	bscan->descr = descr;
+
+	if (scan || !ordered)
+	{
+		/*
+		 * In a parallel index build PG hands us a TableScanDesc whose
+		 * rs_parallel was allocated by table_parallelscan_initialize and
+		 * sized by orioledb_parallelscan_estimate to fit a
+		 * ParallelOScanDescData.  Pass it down to make_btree_seq_scan so
+		 * workers coordinate on the same primary tree instead of each
+		 * scanning the whole tree independently (which would lead to
+		 * duplicate bridge_ctid emissions and trip PG's GIN parallel-merge
+		 * AssertCheckItemPointers / GinBufferStoreTuple invariants on PG18).
+		 */
+		Assert(start_blockno == 0 && numblocks == InvalidBlockNumber);
+		bscan->seq_scan = make_btree_seq_scan(&GET_PRIMARY(descr)->desc,
+											  &o_in_progress_snapshot,
+											  scan ? (ParallelOScanDesc) scan->rs_parallel : NULL);
+		return;
+	}
+
+	Assert(bridge != NULL);
+
+	ItemPointerSet(&bscan->start_iptr, start_blockno, 0);
+	bscan->start_bound.nkeys = 1;
+	bscan->start_bound.keys[0].value = ItemPointerGetDatum(&bscan->start_iptr);
+	bscan->start_bound.keys[0].type = TIDOID;
+	bscan->start_bound.keys[0].flags = O_VALUE_BOUND_LOWER | O_VALUE_BOUND_INCLUSIVE | O_VALUE_BOUND_COERCIBLE;
+	bscan->start_bound.keys[0].comparator = bridge->fields[0].comparator;
+	bscan->start_bound.keys[0].exclusion_fn = NULL;
+	bscan->start_bound.n_row_keys = 0;
+	bscan->start_bound.row_keys = NULL;
+
+	bscan->has_end = numblocks != InvalidBlockNumber &&
+		numblocks <= MaxBlockNumber - start_blockno;
+	if (bscan->has_end)
+	{
+		ItemPointerSet(&bscan->end_iptr, start_blockno + numblocks, 0);
+		bscan->end_bound.nkeys = 1;
+		bscan->end_bound.keys[0].value = ItemPointerGetDatum(&bscan->end_iptr);
+		bscan->end_bound.keys[0].type = TIDOID;
+		bscan->end_bound.keys[0].flags = O_VALUE_BOUND_UPPER | O_VALUE_BOUND_COERCIBLE;
+		bscan->end_bound.keys[0].comparator = bridge->fields[0].comparator;
+		bscan->end_bound.keys[0].exclusion_fn = NULL;
+		bscan->end_bound.n_row_keys = 0;
+		bscan->end_bound.row_keys = NULL;
+	}
+
+	bscan->bridge_it = o_btree_iterator_create(&bridge->desc,
+											   (Pointer) &bscan->start_bound,
+											   BTreeKeyBound,
+											   &o_in_progress_snapshot,
+											   ForwardScanDirection);
+}
+
+static bool
+bridged_build_scan_next(BridgedBuildScan *bscan, TupleTableSlot *slot)
+{
+	OTableDescr *descr = bscan->descr;
+	OIndexDescr *bridge = descr->bridge;
+	OTuple		tup;
+	BTreeLocationHint hint;
+	CommitSeqNo tupleCsn;
+
+	if (bscan->seq_scan)
+	{
+		tup = btree_seq_scan_getnext(bscan->seq_scan, slot->tts_mcxt,
+									 &tupleCsn, &hint);
+		if (O_TUPLE_IS_NULL(tup))
+			return false;
+		tts_orioledb_store_tuple(slot, tup, descr, tupleCsn,
+								 PrimaryIndexNumber, true, &hint);
+		return true;
+	}
+
+	while (true)
+	{
+		OTuple		bridge_tup;
+		OBTreeKeyBound pkey;
+		ItemPointerData iptr;
+		bool		isnull;
+
+		hint.blkno = OInvalidInMemoryBlkno;
+		hint.pageChangeCount = 0;
+
+		bridge_tup = o_btree_iterator_fetch(bscan->bridge_it, &tupleCsn,
+											bscan->has_end ? (Pointer) &bscan->end_bound : NULL,
+											BTreeKeyBound, false, NULL);
+		if (O_TUPLE_IS_NULL(bridge_tup))
+			return false;
+
+		iptr = *DatumGetItemPointer(o_fastgetattr(bridge_tup, 1,
+												  bridge->leafTupdesc,
+												  &bridge->leafSpec,
+												  &isnull));
+		o_fill_pindex_tuple_key_bound(&bridge->desc, bridge_tup, &pkey);
+		tup = o_btree_find_tuple_by_key(&GET_PRIMARY(descr)->desc,
+										(Pointer) &pkey, BTreeKeyBound,
+										&o_in_progress_snapshot, &tupleCsn,
+										slot->tts_mcxt, &hint);
+		pfree(bridge_tup.data);
+
+		if (O_TUPLE_IS_NULL(tup))
+			continue;
+
+		tts_orioledb_store_tuple(slot, tup, descr, tupleCsn,
+								 PrimaryIndexNumber, true, &hint);
+
+		/*
+		 * A concurrent update may have moved the row.  Never summarize the
+		 * new value under a stale bridge ctid.
+		 */
+		if (!ItemPointerEquals(&((OTableSlot *) slot)->bridge_ctid, &iptr))
+		{
+			ExecClearTuple(slot);
+			continue;
+		}
+		return true;
+	}
+}
+
+static void
+bridged_build_scan_end(BridgedBuildScan *bscan)
+{
+	if (bscan->seq_scan)
+		free_btree_seq_scan(bscan->seq_scan);
+	if (bscan->bridge_it)
+		btree_iterator_free(bscan->bridge_it);
+}
+
 static double
 orioledb_index_build_range_scan(Relation heapRelation,
 								Relation indexRelation,
@@ -1272,12 +1432,9 @@ orioledb_index_build_range_scan(Relation heapRelation,
 	if (indexRelation->rd_rel->relam != BTREE_AM_OID || (options && !options->orioledb_index))
 	{
 		OTableDescr *descr;
-		BTreeSeqScan *seq_scan;
+		BridgedBuildScan bscan;
 		TupleTableSlot *primarySlot;
 		double		heap_tuples;
-		OTuple		tup;
-		BTreeLocationHint hint;
-		CommitSeqNo tupleCsn;
 		ExprState  *predicate;
 		EState	   *estate;
 		ExprContext *econtext;
@@ -1296,30 +1453,20 @@ orioledb_index_build_range_scan(Relation heapRelation,
 
 		descr = relation_get_descr_checked(heapRelation);
 
-		/*
-		 * In a parallel index build PG hands us a TableScanDesc whose
-		 * rs_parallel was allocated by table_parallelscan_initialize and
-		 * sized by orioledb_parallelscan_estimate to fit a
-		 * ParallelOScanDescData.  Pass it down to make_btree_seq_scan so
-		 * workers coordinate on the same primary tree instead of each
-		 * scanning the whole tree independently (which would lead to
-		 * duplicate bridge_ctid emissions and trip PG's GIN parallel-merge
-		 * AssertCheckItemPointers / GinBufferStoreTuple invariants on PG18).
-		 */
-		seq_scan = make_btree_seq_scan(&GET_PRIMARY(descr)->desc,
-									   &o_in_progress_snapshot,
-									   scan ? (ParallelOScanDesc) scan->rs_parallel : NULL);
+		bridged_build_scan_begin(&bscan, descr, start_blockno, numblocks, scan,
+								 indexRelation->rd_rel->relam == BRIN_AM_OID ||
+								 start_blockno != 0 ||
+								 numblocks != InvalidBlockNumber);
 		primarySlot = MakeSingleTupleTableSlot(descr->tupdesc, &TTSOpsOrioleDB);
 
 		/* Arrange for econtext's scan tuple to be the tuple under test */
 		econtext->ecxt_scantuple = primarySlot;
 
 		heap_tuples = 0;
-		while (!O_TUPLE_IS_NULL(tup = btree_seq_scan_getnext(seq_scan, primarySlot->tts_mcxt, &tupleCsn, &hint)))
+		while (bridged_build_scan_next(&bscan, primarySlot))
 		{
 			OTableSlot *oslot = (OTableSlot *) primarySlot;
 
-			tts_orioledb_store_tuple(primarySlot, tup, descr, tupleCsn, PrimaryIndexNumber, true, &hint);
 			slot_getallattrs(primarySlot);
 
 			heap_tuples++;
@@ -1368,7 +1515,7 @@ orioledb_index_build_range_scan(Relation heapRelation,
 
 		ExecDropSingleTupleTableSlot(primarySlot);
 		FreeExecutorState(estate);
-		free_btree_seq_scan(seq_scan);
+		bridged_build_scan_end(&bscan);
 
 
 		/* These may have been pointing to the now-gone estate */
@@ -1528,6 +1675,18 @@ orioledb_calculate_relation_size(Relation rel, ForkNumber forkNumber, uint8 meth
 				o_btree_load_shmem(&GET_PRIMARY(descr)->desc);
 				result = (uint64) TREE_NUM_LEAF_PAGES(&GET_PRIMARY(descr)->desc) *
 					ORIOLEDB_BLCKSZ;
+
+				/*
+				 * DEFAULT_SIZE gives RelationGetNumberOfBlocks(), the block
+				 * space the bridged indexes' AMs address by bridge ctid; BRIN
+				 * never looks past it.  After repeated updates, bridge ctids
+				 * can outgrow the primary tree.  pg_relation_size()
+				 * (RELATION_SIZE) keeps reporting the primary tree.
+				 */
+				if (method == DEFAULT_SIZE && descr->bridge)
+					result = Max(result,
+								 (int64) btree_bridge_ctid_nblocks(&GET_PRIMARY(descr)->desc) *
+								 BLCKSZ);
 			}
 		}
 		else
@@ -1608,12 +1767,23 @@ orioledb_estimate_rel_size(Relation rel, int32 *attr_widths,
 						   double *allvisfrac)
 {
 	BlockNumber curpages;
+	BlockNumber costpages;
 	BlockNumber relpages;
 	double		reltuples;
 	double		density;
 
 	/* it has storage, ok to call the smgr */
 	curpages = RelationGetNumberOfBlocks(rel);
+
+	/*
+	 * On a table with bridged indexes RelationGetNumberOfBlocks() also covers
+	 * every bridge ctid handed out so far, which updates keep advancing.  The
+	 * tuple density stored with relpages refers to it, but scans read the
+	 * primary tree's leaf pages: cost those.
+	 */
+	costpages = (BlockNumber) (orioledb_calculate_relation_size(rel, MAIN_FORKNUM,
+																RELATION_SIZE) / BLCKSZ);
+	costpages = Min(costpages, curpages);
 
 	/* coerce values in pg_class to more desirable types */
 	relpages = (BlockNumber) rel->rd_rel->relpages;
@@ -1648,10 +1818,10 @@ orioledb_estimate_rel_size(Relation rel, int32 *attr_widths,
 	if (curpages < 10 &&
 		relpages == 0 &&
 		!rel->rd_rel->relhassubclass)
-		curpages = 10;
+		curpages = costpages = 10;
 
 	/* report estimated # pages */
-	*pages = curpages;
+	*pages = costpages;
 	/* quick exit if rel is clearly empty */
 	if (curpages == 0)
 	{
@@ -2320,7 +2490,13 @@ orioledb_analyze_table(Relation relation,
 	o_btree_load_shmem(&pk->desc);
 
 	*func = orioledb_acquire_sample_rows;
-	*totalpages = TREE_NUM_LEAF_PAGES(&pk->desc);
+
+	/*
+	 * Store the same relpages as index builds and VACUUM do, so the planner's
+	 * tuple density (orioledb_estimate_rel_size()) stays consistent on
+	 * bridged tables.
+	 */
+	*totalpages = RelationGetNumberOfBlocks(relation);
 }
 
 static void
